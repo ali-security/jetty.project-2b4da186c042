@@ -23,10 +23,17 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServletRequest;
@@ -53,6 +60,7 @@ import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.handler.AbstractHandler;
 import org.eclipse.jetty.toolchain.test.MavenTestingUtils;
 import org.eclipse.jetty.util.Attributes;
+import org.eclipse.jetty.util.TypeUtil;
 import org.eclipse.jetty.util.URIUtil;
 import org.eclipse.jetty.util.security.Constraint;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
@@ -146,6 +154,18 @@ public class HttpClientAuthenticationTest extends AbstractHttpClientServerTest
         startDigest(new EmptyServerHandler());
         URI uri = URI.create(scheme + "://localhost:" + connector.getLocalPort());
         test_Authentication(new DigestAuthentication(uri, Authentication.ANY_REALM, "digest", "digest"));
+    }
+
+    @Test
+    public void test_DigestAuthenticationWithUTF8Password() throws Exception
+    {
+        // The password is the EURO sign, which is not representable in ISO-8859-1,
+        // so the client must hash the credentials with UTF-8, like the server does.
+        // @checkstyle-disable-check : AvoidEscapedUnicodeCharactersCheck
+        String password = "\u20AC";
+        start(new DigestServerHandler(realm, "digest_utf8", password));
+        URI uri = URI.create(scheme + "://localhost:" + connector.getLocalPort());
+        test_Authentication(new DigestAuthentication(uri, realm, "digest_utf8", password));
     }
 
     private void test_Authentication(Authentication authentication) throws Exception
@@ -466,5 +486,71 @@ public class HttpClientAuthenticationTest extends AbstractHttpClientServerTest
         // Verify that the response was successful, it's the request that failed.
         Assert.assertTrue(successLatch.await(5, TimeUnit.SECONDS));
         Assert.assertTrue(resultLatch.await(5, TimeUnit.SECONDS));
+    }
+
+    /**
+     * A server-side Digest (MD5, qop=auth) verifier that hashes the credentials
+     * with UTF-8, as RFC 7616 requires, independently of the server's own
+     * DigestAuthenticator, so that the client behavior is tested in isolation.
+     */
+    private static class DigestServerHandler extends AbstractHandler
+    {
+        private static final Pattern PARAM = Pattern.compile("(\\w+)=(?:\"([^\"]*)\"|([^,\\s]*))");
+        private final String realm;
+        private final String user;
+        private final String password;
+
+        private DigestServerHandler(String realm, String user, String password)
+        {
+            this.realm = realm;
+            this.user = user;
+            this.password = password;
+        }
+
+        @Override
+        public void handle(String target, org.eclipse.jetty.server.Request baseRequest, HttpServletRequest request, HttpServletResponse response) throws IOException, ServletException
+        {
+            baseRequest.setHandled(true);
+            String authorization = request.getHeader("Authorization");
+            if (authorization != null && authorization.startsWith("Digest "))
+            {
+                if (verify(request.getMethod(), authorization.substring("Digest ".length())))
+                {
+                    response.setStatus(HttpServletResponse.SC_OK);
+                    return;
+                }
+            }
+            response.setHeader("WWW-Authenticate", "Digest realm=\"" + realm + "\", nonce=\"" +
+                Long.toHexString(System.nanoTime()) + "\", algorithm=MD5, qop=\"auth\", charset=UTF-8");
+            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        }
+
+        private boolean verify(String method, String credentials)
+        {
+            Map<String, String> params = new HashMap<>();
+            Matcher matcher = PARAM.matcher(credentials);
+            while (matcher.find())
+                params.put(matcher.group(1).toLowerCase(Locale.ENGLISH), matcher.group(2) != null ? matcher.group(2) : matcher.group(3));
+            if (!user.equals(params.get("username")) || !realm.equals(params.get("realm")))
+                return false;
+            String ha1 = md5(user + ":" + realm + ":" + password);
+            String ha2 = md5(method + ":" + params.get("uri"));
+            String expected = md5(ha1 + ":" + params.get("nonce") + ":" + params.get("nc") + ":" +
+                params.get("cnonce") + ":" + params.get("qop") + ":" + ha2);
+            return expected.equalsIgnoreCase(params.get("response"));
+        }
+
+        private static String md5(String value)
+        {
+            try
+            {
+                MessageDigest digester = MessageDigest.getInstance("MD5");
+                return TypeUtil.toHexString(digester.digest(value.getBytes(StandardCharsets.UTF_8))).toLowerCase(Locale.ENGLISH);
+            }
+            catch (NoSuchAlgorithmException x)
+            {
+                throw new IllegalStateException(x);
+            }
+        }
     }
 }
